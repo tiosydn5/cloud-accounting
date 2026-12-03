@@ -3,6 +3,23 @@
 // Supabase Client Initialization, Mode Resolver & Safe Database/RPC Helpers
 // ============================================================================
 
+import {
+  normalizeLoginIdentifier,
+  getLoginLockoutStatus,
+  recordFailedLoginAttempt,
+  resetLoginLockout,
+  formatLockoutDuration,
+  createLockoutError,
+  isRetryableNetworkAuthError,
+  sanitizeLoginErrorMessage
+} from './login-lockout.js';
+
+export {
+  getLoginLockoutStatus,
+  resetLoginLockout,
+  formatLockoutDuration
+};
+
 const RUNTIME_CONFIG_STORAGE_KEY = 'kronos_supabase_runtime_config';
 
 const SDK_CDNS = [
@@ -355,17 +372,59 @@ export async function getCurrentUser() {
 }
 
 export async function signInWithPassword(email, password) {
+  const normalizedEmail = normalizeLoginIdentifier(email);
+  const preStatus = getLoginLockoutStatus(normalizedEmail);
+  if (preStatus.locked) {
+    throw createLockoutError(preStatus);
+  }
+
   const client = await getSupabaseClient();
   if (!client) {
     throw new Error(
       sdkStatus.error || 'Supabase SDK tidak dapat terhubung saat ini.'
     );
   }
-  const { data, error } = await client.auth.signInWithPassword({
-    email: String(email || '').trim(),
-    password: String(password || '')
-  });
-  if (error) throw error;
+
+  let authResult;
+  try {
+    authResult = await client.auth.signInWithPassword({
+      email: normalizedEmail,
+      password: String(password || '')
+    });
+  } catch (err) {
+    if (isRetryableNetworkAuthError(err)) {
+      const netErr = new Error(sanitizeLoginErrorMessage(err));
+      netErr.code = 'AUTH_NETWORK_ERROR';
+      throw netErr;
+    }
+    const afterStatus = recordFailedLoginAttempt(normalizedEmail);
+    if (afterStatus.locked) {
+      throw createLockoutError(afterStatus);
+    }
+    const safeErr = new Error(sanitizeLoginErrorMessage(err, afterStatus));
+    safeErr.code = 'AUTH_FAILED';
+    safeErr.lockout = afterStatus;
+    throw safeErr;
+  }
+
+  const { data, error } = authResult || {};
+  if (error) {
+    if (isRetryableNetworkAuthError(error)) {
+      const netErr = new Error(sanitizeLoginErrorMessage(error));
+      netErr.code = 'AUTH_NETWORK_ERROR';
+      throw netErr;
+    }
+    const afterStatus = recordFailedLoginAttempt(normalizedEmail);
+    if (afterStatus.locked) {
+      throw createLockoutError(afterStatus);
+    }
+    const safeErr = new Error(sanitizeLoginErrorMessage(error, afterStatus));
+    safeErr.code = 'AUTH_FAILED';
+    safeErr.lockout = afterStatus;
+    throw safeErr;
+  }
+
+  resetLoginLockout(normalizedEmail);
   setAppMode('live');
   return data;
 }

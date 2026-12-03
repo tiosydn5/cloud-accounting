@@ -12,6 +12,8 @@ import {
   signInWithPassword,
   signUp,
   signOut,
+  getLoginLockoutStatus,
+  formatLockoutDuration,
   fetchUserOrganizations,
   createOrganization,
   fetchOrganizationSnapshot
@@ -49,6 +51,8 @@ const appState = {
   displayCurrency: 'IDR',
   ledgerFilter: 'ALL',
   authTab: 'signin',
+  authLockoutTimer: null,
+  isAuthSubmitting: false,
   journalLines: [],
   expenseChart: null
 };
@@ -139,7 +143,7 @@ function cacheDomElements() {
     'auth-config-status-text', 'auth-toggle-config-btn', 'auth-supabase-config-form',
     'cfg-supabase-url', 'cfg-supabase-key', 'cfg-clear-btn',
     'auth-login-form', 'auth-tab-signin', 'auth-tab-signup',
-    'auth-email', 'auth-password', 'auth-use-demo-btn', 'auth-submit-btn',
+    'auth-email', 'auth-password', 'auth-lockout-banner', 'auth-use-demo-btn', 'auth-submit-btn',
     'auth-create-org-form', 'new-org-name', 'new-org-currency', 'new-org-tax',
     'auth-signedin-panel', 'auth-user-email', 'auth-show-create-org-btn', 'auth-signout-btn',
     'toast-container'
@@ -887,6 +891,68 @@ async function refreshAuthConfigStatus() {
   return cfg;
 }
 
+function stopAuthLockoutTimer() {
+  if (appState.authLockoutTimer) {
+    window.clearInterval(appState.authLockoutTimer);
+    appState.authLockoutTimer = null;
+  }
+}
+
+function syncAuthLockoutUi() {
+  const submitBtn = dom['auth-submit-btn'];
+  const lockoutBanner = dom['auth-lockout-banner'];
+
+  if (appState.authTab !== 'signin') {
+    stopAuthLockoutTimer();
+    lockoutBanner?.classList.add('hidden');
+    if (submitBtn) {
+      submitBtn.disabled = appState.isAuthSubmitting;
+      submitBtn.textContent = appState.isAuthSubmitting ? 'Memproses...' : 'Daftar Akun Baru';
+    }
+    return { locked: false };
+  }
+
+  const email = dom['auth-email']?.value || '';
+  const status = getLoginLockoutStatus(email);
+
+  if (status.locked) {
+    const waitText = formatLockoutDuration(status.remainingMs);
+    if (lockoutBanner) {
+      lockoutBanner.textContent = `Terlalu banyak percobaan login gagal. Akses masuk dikunci sementara selama ${waitText}.`;
+      lockoutBanner.classList.remove('hidden');
+    }
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = `Terkunci (${waitText})`;
+    }
+    if (!appState.authLockoutTimer && !dom['auth-modal']?.classList.contains('hidden')) {
+      appState.authLockoutTimer = window.setInterval(() => {
+        const nextStatus = syncAuthLockoutUi();
+        if (!nextStatus.locked) {
+          stopAuthLockoutTimer();
+        }
+      }, 1000);
+    }
+    return status;
+  }
+
+  stopAuthLockoutTimer();
+  if (lockoutBanner) {
+    if (status.attempts > 0 && status.remainingAttempts > 0) {
+      lockoutBanner.textContent = `Tercatat ${status.attempts} percobaan login gagal. Sisa ${status.remainingAttempts} percobaan sebelum dikunci sementara.`;
+      lockoutBanner.classList.remove('hidden');
+    } else {
+      lockoutBanner.classList.add('hidden');
+      lockoutBanner.textContent = '';
+    }
+  }
+  if (submitBtn) {
+    submitBtn.disabled = appState.isAuthSubmitting;
+    submitBtn.textContent = appState.isAuthSubmitting ? 'Memproses...' : 'Masuk ke Live';
+  }
+  return status;
+}
+
 async function openAuthModal() {
   dom['auth-modal-message'].classList.add('hidden');
   const isSignedIn = Boolean(appState.user);
@@ -900,13 +966,18 @@ async function openAuthModal() {
 
   if (isSignedIn) {
     dom['auth-user-email'].textContent = appState.user.email || appState.user.id;
+    stopAuthLockoutTimer();
   }
 
   dom['auth-modal'].classList.remove('hidden');
+  if (!isSignedIn) {
+    syncAuthLockoutUi();
+  }
   await refreshAuthConfigStatus();
 }
 
 function closeAuthModal() {
+  stopAuthLockoutTimer();
   dom['auth-modal'].classList.add('hidden');
 }
 
@@ -1080,24 +1151,46 @@ function bindEvents() {
     appState.authTab = 'signin';
     dom['auth-tab-signin'].classList.add('is-selected');
     dom['auth-tab-signup'].classList.remove('is-selected');
-    dom['auth-submit-btn'].textContent = 'Masuk ke Live';
+    syncAuthLockoutUi();
   });
   dom['auth-tab-signup'].addEventListener('click', () => {
     appState.authTab = 'signup';
     dom['auth-tab-signup'].classList.add('is-selected');
     dom['auth-tab-signin'].classList.remove('is-selected');
-    dom['auth-submit-btn'].textContent = 'Daftar Akun Baru';
+    syncAuthLockoutUi();
+  });
+
+  dom['auth-email']?.addEventListener('input', () => {
+    if (appState.authTab === 'signin') {
+      syncAuthLockoutUi();
+    }
   });
 
   dom['auth-login-form'].addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (appState.isAuthSubmitting) return;
+
     const email = dom['auth-email'].value;
     const password = dom['auth-password'].value;
-    dom['auth-submit-btn'].disabled = true;
+
+    if (appState.authTab === 'signin') {
+      const lockStatus = syncAuthLockoutUi();
+      if (lockStatus.locked) {
+        setAuthModalMessage(
+          `Terlalu banyak percobaan login gagal. Coba lagi dalam ${formatLockoutDuration(lockStatus.remainingMs)}.`,
+          true
+        );
+        return;
+      }
+    }
+
+    appState.isAuthSubmitting = true;
+    syncAuthLockoutUi();
 
     try {
       if (appState.authTab === 'signin') {
         await signInWithPassword(email, password);
+        dom['auth-password'].value = '';
         closeAuthModal();
         await bootstrapDashboard();
         showToast('Login Supabase berhasil.');
@@ -1111,7 +1204,8 @@ function bindEvents() {
     } catch (err) {
       setAuthModalMessage(err?.message || 'Autentikasi gagal.', true);
     } finally {
-      dom['auth-submit-btn'].disabled = false;
+      appState.isAuthSubmitting = false;
+      syncAuthLockoutUi();
     }
   });
 

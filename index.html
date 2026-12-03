@@ -668,6 +668,12 @@
             <label for="auth-password" class="block text-xs font-medium text-[#6B7280] mb-1">Password</label>
             <input type="password" id="auth-password" required minlength="6" placeholder="Minimal 6 karakter" class="kronos-input text-sm" />
           </div>
+          <div
+            id="auth-lockout-banner"
+            role="status"
+            aria-live="polite"
+            class="hidden rounded-2xl border border-amber-200 bg-amber-50 text-amber-900 px-3.5 py-2.5 text-xs font-medium leading-relaxed"
+          ></div>
           <div class="flex items-center justify-between gap-2 pt-2">
             <button type="button" id="auth-use-demo-btn" class="btn-secondary px-4 py-2 text-xs">Tetap Mode Demo</button>
             <button type="submit" id="auth-submit-btn" class="btn-primary px-5 py-2 text-xs">Masuk ke Live</button>
